@@ -12,15 +12,28 @@ use Illuminate\Support\Facades\DB;
 /**
  * PostGIS-backed driver locator.
  *
- * The query:
- *   - sorts drivers by geodesic distance to the pickup point
- *     (geography <-> geography uses spheroid math + the GiST index)
- *   - filters to status='available' and no currently-active order
- *   - takes a row-level lock with SKIP LOCKED so concurrent assigns
- *     cannot pick the same driver
+ * Two-stage query:
  *
- * MUST be called inside a transaction. Caller wraps the whole assign
- * use case in DB::transaction(...).
+ *  1. Inner subquery (no locks): finds the nearest available driver
+ *     who has no active order, using the KNN operator (<->) against
+ *     the GiST index on drivers.location.
+ *
+ *  2. Outer SELECT ... FOR UPDATE SKIP LOCKED: takes a row-level lock
+ *     on that single chosen driver row.
+ *
+ * Why two stages: combining FOR UPDATE with LIMIT + KNN + NOT EXISTS
+ * in a single query trips PostgreSQL's "attempted to lock invisible
+ * tuple" guard under concurrent updates (the planner can re-evaluate
+ * the subquery during locking). Locking only the outer row sidesteps
+ * that and keeps the semantics we want.
+ *
+ * Concurrency: if the chosen driver row is locked by another in-flight
+ * assignment, SKIP LOCKED returns nothing and we surface "no available
+ * driver" — the caller may retry; on retry, the now-busy driver is
+ * filtered out of the candidate set. The partial unique index
+ * `one_active_order_per_driver` is the final hard invariant.
+ *
+ * Must be called inside an open transaction.
  */
 final class PostgisDriverLocator implements DriverLocator
 {
@@ -40,24 +53,28 @@ final class PostgisDriverLocator implements DriverLocator
                     ST_SetSRID(ST_MakePoint(?, ?), 4326)::geography
                 ) AS distance_meters
             FROM drivers d
-            WHERE d.status = ?
-              AND d.location IS NOT NULL
-              AND NOT EXISTS (
-                  SELECT 1
-                  FROM orders o
-                  WHERE o.driver_id = d.id
-                    AND o.status IN ($placeholders)
-              )
-            ORDER BY d.location <-> ST_SetSRID(ST_MakePoint(?, ?), 4326)::geography
-            LIMIT 1
-            FOR UPDATE OF d SKIP LOCKED
+            WHERE d.id = (
+                SELECT d2.id
+                FROM drivers d2
+                WHERE d2.status = ?
+                  AND d2.location IS NOT NULL
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM orders o
+                      WHERE o.driver_id = d2.id
+                        AND o.status IN ($placeholders)
+                  )
+                ORDER BY d2.location <-> ST_SetSRID(ST_MakePoint(?, ?), 4326)::geography
+                LIMIT 1
+            )
+            FOR UPDATE SKIP LOCKED
         SQL;
 
         $bindings = [
-            $pickupLongitude, $pickupLatitude, // ST_Distance point
+            $pickupLongitude, $pickupLatitude, // ST_Distance reported to caller
             DriverStatus::Available->value,
             ...$activeStatuses,
-            $pickupLongitude, $pickupLatitude, // ORDER BY point
+            $pickupLongitude, $pickupLatitude, // KNN order
         ];
 
         $row = DB::selectOne($sql, $bindings);
